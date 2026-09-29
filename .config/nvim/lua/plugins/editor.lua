@@ -175,7 +175,24 @@ return {
 			},
 		},
 		config = function()
-			require("telescope").load_extension("fzf")
+			local telescope = require("telescope")
+			local actions = require("telescope.actions")
+			telescope.load_extension("fzf")
+
+			telescope.setup({
+				defaults = {
+					mappings = {
+						i = {
+							["<C-b>"] = actions.results_scrolling_up,
+							["<C-f>"] = actions.results_scrolling_down,
+						},
+						n = {
+							["<C-b>"] = actions.results_scrolling_up,
+							["<C-f>"] = actions.results_scrolling_down,
+						},
+					},
+				},
+			})
 		end,
 	},
 }

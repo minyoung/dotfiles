@@ -1,8 +1,15 @@
 BIN_DIR := bin
 
-build:
+build: codesearch count-commands txc
+
+codesearch:
+	go build -o $(BIN_DIR)/codesearch ./cmd/codesearch
+
+count-commands:
 	go build -o $(BIN_DIR)/count-commands ./cmd/count-commands
 	go build -o $(BIN_DIR)/top-commands ./cmd/top-commands
+
+txc:
 	go build -o $(BIN_DIR)/txc ./cmd/txc
 
 test:
