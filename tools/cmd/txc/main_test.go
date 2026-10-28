@@ -150,6 +150,8 @@ func TestStripVerbose(t *testing.T) {
 		{[]string{"k8scurl", "-v", "svc/api", "/x"}, []string{"k8scurl", "svc/api", "/x"}, true},
 		{[]string{"k8scurl", "svc/api", "/x", "--verbose"}, []string{"k8scurl", "svc/api", "/x"}, true},
 		{[]string{"--verbose", "-v", "urlencode", "hi"}, []string{"urlencode", "hi"}, true},
+		{[]string{"k8scurl", "svc/api", "/x", "--", "-v"}, []string{"k8scurl", "svc/api", "/x", "--", "-v"}, false},
+		{[]string{"-v", "k8scurl", "svc/api", "/x", "--", "-v"}, []string{"k8scurl", "svc/api", "/x", "--", "-v"}, true},
 	}
 	for _, tc := range cases {
 		got, found := stripVerbose(tc.args)

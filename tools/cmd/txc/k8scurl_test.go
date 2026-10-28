@@ -1,65 +1,52 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
-	"strconv"
-	"strings"
 	"testing"
 )
 
 func TestParseK8scurlArgs(t *testing.T) {
 	cases := []struct {
-		name        string
-		args        []string
-		wantTarget  string
-		wantPath    string
-		wantNS      string
-		wantContext string
-		wantPort    string
-		wantMethod  string
-		wantData    string
+		name string
+		args []string
+		want k8scurlOpts
 	}{
 		{
-			name:       "minimal",
-			args:       []string{"svc/api", "/healthz"},
-			wantTarget: "svc/api", wantPath: "/healthz", wantMethod: "GET",
+			name: "minimal",
+			args: []string{"svc/api", "/healthz"},
+			want: k8scurlOpts{target: "svc/api", path: "/healthz"},
 		},
 		{
-			name:       "flags separate",
-			args:       []string{"-n", "prod", "--context", "kind-dev", "-p", "http", "deploy/api", "/metrics"},
-			wantTarget: "deploy/api", wantPath: "/metrics", wantMethod: "GET",
-			wantNS: "prod", wantContext: "kind-dev", wantPort: "http",
+			name: "flags separate",
+			args: []string{"-n", "prod", "--context", "kind-dev", "-p", "http", "deploy/api", "/metrics"},
+			want: k8scurlOpts{target: "deploy/api", path: "/metrics", namespace: "prod", context: "kind-dev", port: "http"},
 		},
 		{
-			name:       "flags equals",
-			args:       []string{"--namespace=prod", "-p=8080", "--request=DELETE", "api", "/x"},
-			wantTarget: "api", wantPath: "/x", wantNS: "prod", wantPort: "8080", wantMethod: "DELETE",
+			name: "flags equals",
+			args: []string{"--namespace=prod", "-p=8080", "api", "/x"},
+			want: k8scurlOpts{target: "api", path: "/x", namespace: "prod", port: "8080"},
 		},
 		{
-			name:       "data implies post",
-			args:       []string{"svc/api", "/submit", "-d", `{"a":1}`},
-			wantTarget: "svc/api", wantPath: "/submit", wantMethod: "POST", wantData: `{"a":1}`,
+			name: "flags between positionals",
+			args: []string{"pod/api-abc", "-n", "prod", "/debug/pprof"},
+			want: k8scurlOpts{target: "pod/api-abc", path: "/debug/pprof", namespace: "prod"},
 		},
 		{
-			name:       "explicit method with data",
-			args:       []string{"svc/api", "/submit", "-d", "x", "-X", "put"},
-			wantTarget: "svc/api", wantPath: "/submit", wantMethod: "PUT", wantData: "x",
+			name: "everything after PATH goes to curl",
+			args: []string{"svc/api", "/submit", "-H", "X-A: 1", "-n", "-d", "@body.json", "extra"},
+			want: k8scurlOpts{target: "svc/api", path: "/submit",
+				curlArgs: []string{"-H", "X-A: 1", "-n", "-d", "@body.json", "extra"}},
 		},
 		{
-			name:       "flags after positionals",
-			args:       []string{"pod/api-abc", "/debug/pprof", "-n", "prod"},
-			wantTarget: "pod/api-abc", wantPath: "/debug/pprof", wantNS: "prod", wantMethod: "GET",
+			name: "leading -- after PATH is dropped",
+			args: []string{"svc/api", "/x", "--", "-v", "--", "y"},
+			want: k8scurlOpts{target: "svc/api", path: "/x", curlArgs: []string{"-v", "--", "y"}},
 		},
 		{
-			name:       "arbitrary method passes through uppercased",
-			args:       []string{"svc/api", "/x", "-X", "patch"},
-			wantTarget: "svc/api", wantPath: "/x", wantMethod: "PATCH",
+			name: "-- before positionals",
+			args: []string{"-n", "prod", "--", "svc/api", "/x", "-i"},
+			want: k8scurlOpts{target: "svc/api", path: "/x", namespace: "prod", curlArgs: []string{"-i"}},
 		},
 	}
 	for _, tc := range cases {
@@ -71,15 +58,8 @@ func TestParseK8scurlArgs(t *testing.T) {
 			if help {
 				t.Fatal("unexpected help")
 			}
-			got := *o
-			got.timeout = "" // asserted separately in TestParseK8scurlArgsTimeout
-			want := k8scurlOpts{
-				namespace: tc.wantNS, context: tc.wantContext, port: tc.wantPort,
-				method: tc.wantMethod, data: tc.wantData,
-				target: tc.wantTarget, path: tc.wantPath,
-			}
-			if got != want {
-				t.Errorf("got  %+v\nwant %+v", got, want)
+			if !reflect.DeepEqual(*o, tc.want) {
+				t.Errorf("got  %+v\nwant %+v", *o, tc.want)
 			}
 		})
 	}
@@ -88,8 +68,7 @@ func TestParseK8scurlArgs(t *testing.T) {
 func TestParseK8scurlArgsErrors(t *testing.T) {
 	cases := [][]string{
 		{"svc/api"},                  // missing PATH
-		{"svc/api", "/x", "extra"},   // too many positionals
-		{"svc/api", "/x", "-n"},      // dangling flag value
+		{"svc/api", "-n"},            // dangling flag value
 		{"--bogus", "svc/api", "/x"}, // unknown flag
 	}
 	for _, args := range cases {
@@ -103,31 +82,19 @@ func TestParseK8scurlArgsHelp(t *testing.T) {
 	if _, help, _ := parseK8scurlArgs([]string{"-h"}); !help {
 		t.Error("expected help for -h")
 	}
-}
-
-func TestParseK8scurlArgsTimeout(t *testing.T) {
-	o, _, err := parseK8scurlArgs([]string{"svc/api", "/x"})
-	if err != nil || o.timeout != defaultK8scurlTimeout {
-		t.Errorf("default timeout = %q (err %v), want %q", o.timeout, err, defaultK8scurlTimeout)
-	}
-	for _, args := range [][]string{
-		{"-m", "5s", "svc/api", "/x"},
-		{"--max-time=5s", "svc/api", "/x"},
-		{"--request-timeout=5s", "svc/api", "/x"},
-	} {
-		o, _, err := parseK8scurlArgs(args)
-		if err != nil || o.timeout != "5s" {
-			t.Errorf("%q: timeout = %q (err %v), want 5s", args, o.timeout, err)
-		}
+	// After PATH, -h belongs to curl.
+	if o, help, err := parseK8scurlArgs([]string{"svc/api", "/x", "-h"}); err != nil || help ||
+		!reflect.DeepEqual(o.curlArgs, []string{"-h"}) {
+		t.Errorf("trailing -h: help=%v err=%v", help, err)
 	}
 }
 
 func TestK8scurlArgSplits(t *testing.T) {
-	o := &k8scurlOpts{timeout: "5s", context: "kind-dev"}
+	o := &k8scurlOpts{context: "kind-dev"}
 
 	// Read-only kubectl calls carry the request timeout...
 	if got := o.getArgs(); !reflect.DeepEqual(
-		got, []string{"--context", "kind-dev", "--request-timeout=5s"}) {
+		got, []string{"--context", "kind-dev", "--request-timeout=30s"}) {
 		t.Errorf("getArgs = %q", got)
 	}
 	// ...but port-forward must not, or it would be cut off mid-request.
@@ -136,18 +103,14 @@ func TestK8scurlArgSplits(t *testing.T) {
 	}
 }
 
-func TestParseK8scurlArgsFail(t *testing.T) {
-	for _, args := range [][]string{
-		{"-f", "svc/api", "/x"},
-		{"svc/api", "/x", "--fail"},
-	} {
-		o, _, err := parseK8scurlArgs(args)
-		if err != nil || !o.fail {
-			t.Errorf("%q: fail = %v (err %v)", args, o.fail, err)
-		}
+func TestCurlArgs(t *testing.T) {
+	got := curlArgs(4321, "/submit?x=1", []string{"-H", "X-A: 1"})
+	want := []string{"-H", "X-A: 1", "http://127.0.0.1:4321/submit?x=1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("curlArgs = %q, want %q", got, want)
 	}
-	if o, _, _ := parseK8scurlArgs([]string{"svc/api", "/x"}); o.fail {
-		t.Error("fail should default to false")
+	if got := curlArgs(80, "healthz", nil); !reflect.DeepEqual(got, []string{"http://127.0.0.1:80/healthz"}) {
+		t.Errorf("curlArgs no slash = %q", got)
 	}
 }
 
@@ -214,47 +177,6 @@ func TestContainerPortChoices(t *testing.T) {
 	want := []portChoice{{name: "http", number: 8080}, {number: 9090}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("containerPortChoices = %+v, want %+v", got, want)
-	}
-}
-
-func TestDoHTTP(t *testing.T) {
-	var gotMethod, gotPath, gotBody string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotPath = r.URL.RequestURI()
-		b, _ := io.ReadAll(r.Body)
-		gotBody = string(b)
-		w.WriteHeader(503)
-		_, _ = fmt.Fprint(w, "unhealthy\n")
-	}))
-	defer srv.Close()
-
-	port, err := strconv.Atoi(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"))
-	if err != nil {
-		t.Fatalf("test server port: %v", err)
-	}
-
-	status, body, err := doHTTP(context.Background(), port, "POST", "/submit?x=1", "payload")
-	if err != nil {
-		t.Fatalf("doHTTP: %v", err)
-	}
-	if status != 503 || body != "unhealthy\n" {
-		t.Errorf("status=%d body=%q", status, body)
-	}
-	if gotMethod != "POST" || gotPath != "/submit?x=1" || gotBody != "payload" {
-		t.Errorf("server saw method=%q path=%q body=%q", gotMethod, gotPath, gotBody)
-	}
-}
-
-func TestReadData(t *testing.T) {
-	if got, _ := readData(""); got != "" {
-		t.Errorf("empty: %q", got)
-	}
-	if got, _ := readData("literal"); got != "literal" {
-		t.Errorf("literal: %q", got)
-	}
-	if _, err := readData("@/no/such/file/here"); err == nil {
-		t.Error("missing file: expected error")
 	}
 }
 

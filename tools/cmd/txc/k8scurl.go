@@ -5,9 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
@@ -17,23 +17,26 @@ import (
 	"time"
 )
 
-const k8scurlUsage = `usage: txc k8scurl [flags] TARGET PATH
+const k8scurlUsage = `usage: txc k8scurl [flags] TARGET PATH [curl args...]
 
 TARGET is svc/NAME (the default when no prefix is given), deploy/NAME, or
 pod/NAME. PATH is the request path, e.g. /healthz or /metrics?verbose=1.
 
-k8scurl runs "kubectl port-forward" to a local port, makes the HTTP request
-against it, prints the response body, and tears the forward down.
+k8scurl runs "kubectl port-forward" to a local port, runs curl against
+http://127.0.0.1:PORT/PATH with every argument after PATH, and tears the
+forward down. curl's output and exit code pass through unchanged.
 
-flags:
+flags (must come before PATH):
   -n, --namespace NS    namespace (default: the current context's namespace)
       --context CTX      kubeconfig context
   -p, --port PORT        service or container port, by name or number; required
                          only when the target exposes more than one
-  -X, --request METHOD   HTTP method (default GET, or POST when -d is given)
-  -d, --data DATA        request body; @file reads a file, @- reads stdin
-  -f, --fail             exit non-zero and print nothing on HTTP status >= 400
-  -m, --max-time DUR     overall timeout (default 30s; e.g. 5s, 2m)
+
+Everything after PATH goes to curl, e.g. -H 'Accept: application/json', -i,
+-f, -m 5, -d @body.json. txc's global -v is stripped from the arguments; to
+pass curl its own -v, put it after --:
+
+  txc k8scurl svc/api /healthz -- -v
 
 The global -v/--verbose flag (or TXC_DEBUG=1) traces each step to stderr.`
 
@@ -41,22 +44,20 @@ type k8scurlOpts struct {
 	namespace string
 	context   string
 	port      string
-	method    string
-	data      string
 	target    string
 	path      string
-	timeout   string
-	fail      bool
+	curlArgs  []string
 }
 
-// defaultK8scurlTimeout bounds the whole operation so a stuck port-forward or a
-// hung endpoint fails loudly instead of hanging forever. Override with -m.
-const defaultK8scurlTimeout = "30s"
+// k8scurlSetupTimeout bounds the kubectl lookups and the wait for the
+// port-forward to become ready, so a stuck cluster fails loudly instead of
+// hanging. It does not bound the curl request; pass curl's own -m for that.
+const k8scurlSetupTimeout = 30 * time.Second
 
-// k8scurl port-forwards to an in-cluster Service, Deployment, or Pod and makes
-// a single HTTP request against the forwarded local port. It resolves the
-// remote port from the target's spec (unless -p is given), lets kubectl pick a
-// free local port, and returns the response body.
+// k8scurl port-forwards to an in-cluster Service, Deployment, or Pod and runs
+// curl against the forwarded local port. It resolves the remote port from the
+// target's spec (unless -p is given), lets kubectl pick a free local port, and
+// exits with curl's exit code.
 func k8scurl(args []string) (string, error) {
 	o, help, err := parseK8scurlArgs(args)
 	if err != nil {
@@ -65,14 +66,10 @@ func k8scurl(args []string) (string, error) {
 	if help {
 		return k8scurlUsage, nil
 	}
-	debugf("parsed: target=%q path=%q method=%s namespace=%q context=%q port=%q data=%dB timeout=%s",
-		o.target, o.path, o.method, o.namespace, o.context, o.port, len(o.data), o.timeout)
+	debugf("parsed: target=%q path=%q namespace=%q context=%q port=%q curl args=%q",
+		o.target, o.path, o.namespace, o.context, o.port, o.curlArgs)
 
-	deadline, err := time.ParseDuration(o.timeout)
-	if err != nil {
-		return "", fmt.Errorf("bad -m/--max-time %q: %w", o.timeout, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	ctx, cancel := context.WithTimeout(context.Background(), k8scurlSetupTimeout)
 	defer cancel()
 
 	ns := o.namespace
@@ -103,26 +100,21 @@ func k8scurl(args []string) (string, error) {
 	defer stop()
 	debugf("forwarding 127.0.0.1:%d -> %s/%s:%s", localPort, kind, name, remotePort)
 
-	status, body, err := doHTTP(ctx, localPort, o.method, o.path, o.data)
+	code, err := runCurl(curlArgs(localPort, o.path, o.curlArgs))
+	stop() // os.Exit below skips the defer
 	if err != nil {
 		return "", err
 	}
-	debugf("HTTP %d, %d bytes", status, len(body))
-
-	if o.fail && status >= 400 {
-		return "", fmt.Errorf("HTTP %d", status)
+	if code != 0 {
+		os.Exit(code)
 	}
-	return strings.TrimRight(body, "\n"), nil
+	return "", nil
 }
 
 // getArgs are the kubectl flags for the read-only `get`/`config` calls that
 // resolve the namespace and port.
 func (o *k8scurlOpts) getArgs() []string {
-	a := o.forwardArgs()
-	if o.timeout != "" {
-		a = append(a, "--request-timeout="+o.timeout)
-	}
-	return a
+	return append(o.forwardArgs(), "--request-timeout="+k8scurlSetupTimeout.String())
 }
 
 // forwardArgs are the kubectl flags safe to pass to `port-forward` (no
@@ -135,20 +127,16 @@ func (o *k8scurlOpts) forwardArgs() []string {
 	return a
 }
 
-// parseK8scurlArgs splits the argument list into txc's own flags and the two
-// positionals (TARGET, PATH). The HTTP method defaults to GET, or POST when a
-// body is supplied without an explicit -X.
+// parseK8scurlArgs parses txc's own flags up to the two positionals (TARGET,
+// PATH); everything after PATH is kept verbatim for curl, minus one leading
+// "--" separator.
 func parseK8scurlArgs(args []string) (*k8scurlOpts, bool, error) {
 	o := &k8scurlOpts{}
 
-	pos, help, err := parseFlags(args, false,
-		boolFlag(&o.fail, "-f", "--fail"),
-		strFlag(&o.timeout, "-m", "--max-time", "--request-timeout"),
+	pos, tail, help, err := parseFlagsN(args, false, 2,
 		strFlag(&o.namespace, "-n", "--namespace"),
 		strFlag(&o.context, "--context"),
 		strFlag(&o.port, "-p", "--port"),
-		strFlag(&o.method, "-X", "--request"),
-		strFlag(&o.data, "-d", "--data"),
 	)
 	if err != nil {
 		return nil, false, err
@@ -156,28 +144,45 @@ func parseK8scurlArgs(args []string) (*k8scurlOpts, bool, error) {
 	if help {
 		return nil, true, nil
 	}
-
-	switch {
-	case len(pos) < 2:
+	if len(pos) < 2 {
 		return nil, false, fmt.Errorf("need TARGET and PATH arguments (see -h)")
-	case len(pos) > 2:
-		return nil, false, fmt.Errorf("unexpected argument %q", pos[2])
 	}
 	o.target, o.path = pos[0], pos[1]
 
-	if o.timeout == "" {
-		o.timeout = defaultK8scurlTimeout
+	if len(tail) > 0 && tail[0] == "--" {
+		tail = tail[1:]
 	}
-	if o.method == "" {
-		if o.data != "" {
-			o.method = "POST"
-		} else {
-			o.method = "GET"
-		}
-	} else {
-		o.method = strings.ToUpper(o.method)
+	if len(tail) > 0 {
+		o.curlArgs = tail
 	}
 	return o, false, nil
+}
+
+// curlArgs builds curl's argument list: the user's flags followed by the URL
+// on the forwarded local port.
+func curlArgs(localPort int, path string, extra []string) []string {
+	u := fmt.Sprintf("http://127.0.0.1:%d/%s", localPort, strings.TrimLeft(path, "/"))
+	return append(append([]string{}, extra...), u)
+}
+
+// runCurl execs curl with the given args and inherited stdio, returning its
+// exit code. A non-zero exit is not an error; only a failure to start or wait
+// for the process is.
+func runCurl(args []string) (int, error) {
+	debugf("curl %s", strings.Join(args, " "))
+	cmd := exec.Command("curl", args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	err := cmd.Run()
+	if err == nil {
+		return 0, nil
+	}
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		return ee.ExitCode(), nil
+	}
+	return 0, fmt.Errorf("running curl: %w", err)
 }
 
 // splitTarget parses a "kind/name" target, defaulting to a Service when the
@@ -328,13 +333,14 @@ var forwardingLineRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)`)
 // portForward starts `kubectl port-forward <target> :<remotePort>` in the
 // background, waits for it to report the local port it bound, and returns that
 // port plus a stop func that kills the forward. It fails if the forward exits
-// or the context is cancelled before it is ready.
+// or the context is cancelled before it is ready; ctx only bounds that wait,
+// not the forward's lifetime.
 func portForward(ctx context.Context, fwdArgs []string, target, remotePort string) (int, func(), error) {
 	args := append([]string{}, fwdArgs...)
 	args = append(args, "port-forward", target, ":"+remotePort)
 	debugf("kubectl %s", strings.Join(args, " "))
 
-	cmd := exec.CommandContext(ctx, "kubectl", args...)
+	cmd := exec.Command("kubectl", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, nil, err
@@ -386,54 +392,6 @@ func portForward(ctx context.Context, fwdArgs []string, target, remotePort strin
 			return 0, nil, r.err
 		}
 		return r.port, stop, nil
-	}
-}
-
-// doHTTP makes the request against the forwarded local port and returns the
-// status code and response body.
-func doHTTP(ctx context.Context, localPort int, method, path, data string) (int, string, error) {
-	body, err := readData(data)
-	if err != nil {
-		return 0, "", err
-	}
-
-	u := fmt.Sprintf("http://127.0.0.1:%d/%s", localPort, strings.TrimLeft(path, "/"))
-	var r io.Reader
-	if body != "" {
-		r = strings.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u, r)
-	if err != nil {
-		return 0, "", err
-	}
-	debugf("%s %s", method, u)
-
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		return 0, "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return resp.StatusCode, "", err
-	}
-	return resp.StatusCode, string(b), nil
-}
-
-// readData resolves a curl-style -d value: literal text, @file, or @- (stdin).
-func readData(d string) (string, error) {
-	switch {
-	case d == "":
-		return "", nil
-	case d == "@-":
-		b, err := io.ReadAll(os.Stdin)
-		return string(b), err
-	case strings.HasPrefix(d, "@"):
-		b, err := os.ReadFile(d[1:])
-		return string(b), err
-	default:
-		return d, nil
 	}
 }
 

@@ -38,6 +38,14 @@ func boolFlag(dst *bool, names ...string) flagSpec {
 // keepUnknown is how the snowflake command forwards "snow"'s own flags
 // untouched.
 func parseFlags(args []string, keepUnknown bool, specs ...flagSpec) (rest []string, help bool, err error) {
+	rest, _, help, err = parseFlagsN(args, keepUnknown, 0, specs...)
+	return rest, help, err
+}
+
+// parseFlagsN is parseFlags that, when n > 0, stops as soon as it has
+// collected n non-flag arguments and returns everything after the nth one
+// unparsed in tail. It is how k8scurl hands its trailing arguments to curl.
+func parseFlagsN(args []string, keepUnknown bool, n int, specs ...flagSpec) (rest, tail []string, help bool, err error) {
 	byName := make(map[string]flagSpec)
 	for _, s := range specs {
 		for _, n := range s.names {
@@ -50,11 +58,18 @@ func parseFlags(args []string, keepUnknown bool, specs ...flagSpec) (rest []stri
 
 		switch {
 		case a == "--":
-			return append(rest, args[i+1:]...), false, nil
+			rest = append(rest, args[i+1:]...)
+			if n > 0 && len(rest) > n {
+				return rest[:n], rest[n:], false, nil
+			}
+			return rest, nil, false, nil
 		case a == "-h" || a == "--help":
-			return nil, true, nil
+			return nil, nil, true, nil
 		case a == "-" || !strings.HasPrefix(a, "-"):
 			rest = append(rest, a)
+			if len(rest) == n {
+				return rest, args[i+1:], false, nil
+			}
 			continue
 		}
 
@@ -66,23 +81,23 @@ func parseFlags(args []string, keepUnknown bool, specs ...flagSpec) (rest []stri
 				rest = append(rest, a)
 				continue
 			}
-			return nil, false, fmt.Errorf("unknown flag %q", name)
+			return nil, nil, false, fmt.Errorf("unknown flag %q", name)
 		}
 
 		switch {
 		case s.boolVal != nil:
 			if hasVal {
-				return nil, false, fmt.Errorf("%s takes no value", name)
+				return nil, nil, false, fmt.Errorf("%s takes no value", name)
 			}
 			*s.boolVal = true
 		case hasVal:
 			*s.strVal = val
 		case i+1 >= len(args):
-			return nil, false, fmt.Errorf("missing value for %s", name)
+			return nil, nil, false, fmt.Errorf("missing value for %s", name)
 		default:
 			i++
 			*s.strVal = args[i]
 		}
 	}
-	return rest, false, nil
+	return rest, nil, false, nil
 }

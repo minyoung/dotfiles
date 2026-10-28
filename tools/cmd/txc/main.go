@@ -42,12 +42,16 @@ func debugf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "[txc] "+format+"\n", args...)
 }
 
-// stripVerbose removes every -v/--verbose entry from args, reporting whether at
-// least one was present. The flag is global, so it is pulled out here rather
-// than in each subcommand's own parser.
+// stripVerbose removes every -v/--verbose entry before the first "--" from
+// args, reporting whether at least one was present. The flag is global, so it
+// is pulled out here rather than in each subcommand's own parser; "--" lets a
+// passthrough command (k8scurl, snowflake) forward its own -v.
 func stripVerbose(args []string) (rest []string, found bool) {
 	rest = make([]string, 0, len(args))
-	for _, a := range args {
+	for i, a := range args {
+		if a == "--" {
+			return append(rest, args[i:]...), found
+		}
 		if a == "-v" || a == "--verbose" {
 			found = true
 			continue
@@ -98,7 +102,7 @@ var commands = []command{
 	},
 	{
 		name: "k8scurl",
-		help: "HTTP request to an in-cluster Service/Deployment/Pod via kubectl port-forward (see -h)",
+		help: "curl an in-cluster Service/Deployment/Pod via kubectl port-forward (see -h)",
 		run:  k8scurl,
 	},
 }
