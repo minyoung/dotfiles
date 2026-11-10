@@ -16,26 +16,11 @@ export AWT_TOOLKIT=MToolkit
 # export _JAVA_AWT_WM_NONREPARENTING=1
 
 # shell helper/extensions
-if which rbenv >/dev/null; then eval "$(rbenv init -)"; fi
-if which pyenv >/dev/null; then eval "$(pyenv init -)"; fi
 if which scmpuff >/dev/null; then eval "$(scmpuff init -s)"; fi
 if which brew >/dev/null; then eval "$(brew shellenv)"; fi
 
-# python/ruby package paths
-export PYTHONPATH=.:${HOME}/.python:${HOME}/.python/lib
-export GEM_PATH=${HOME}/.gem/ruby/1.8
-export CLASSPATH=.:${HOME}/.java/lib/\*
-export PERL5LIB="${HOME}/.perl/share/perl/5.8.8/:${HOME}/.perl/lib/perl/5.8.8/"
-
 # general python setup
 export PYTHONSTARTUP=${HOME}/.pythonrc
-export VIRTUALENV_DIR=${HOME}/.python/envs/
-export WORKON_HOME=${VIRTUALENV_DIR}
-source_if_exists "$HOME/.python/bin/virtualenvwrapper.sh"
-
-# nvm
-export NVM_DIR="$HOME/.nvm"
-source_if_exists "$NVM_DIR/nvm.sh"
 
 # disable start/stop output control
 stty -ixon

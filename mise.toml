@@ -1,0 +1,50 @@
+[bootstrap.packages]
+"brew:bat" = "latest"
+"brew:fd" = "latest"
+"brew:fzf" = "latest"
+"brew:git-delta" = "latest"
+"brew:jq" = "latest"
+"brew:lsd" = "latest"
+"brew:neovim" = "latest"
+"brew:ouch" = "latest"
+"brew:ripgrep" = "latest"
+"brew:scmpuff" = "latest"
+"brew:tmux" = "latest"
+"brew:unar" = "latest"
+# "brew:colima" = "latest"
+
+"brew:go" = "latest"
+
+[dotfiles]
+"~/.inputrc" = { source = ".inputrc" }
+"~/.tmux.conf" = { source = ".tmux.conf" }
+"~/.gitconfig" = { source = ".gitconfig" }
+"~/.aliasrc" = { source = ".aliasrc" }
+"~/.bash_logout" = { source = ".bash_logout" }
+"~/.bash_profile" = { source = ".bash_profile" }
+"~/.bashrc" = { source = ".bashrc" }
+"~/.sh" = { source = ".sh" }
+"~/.zlogout" = { source = ".zlogout" }
+"~/.zprofile" = { source = ".zprofile" }
+"~/.zsh" = { source = ".zsh" }
+"~/.zshrc" = { source = ".zshrc" }
+"~/.fzf.zsh" = { source = ".fzf.zsh" }
+"~/.config/nvim" = { source = ".config/nvim" }
+
+# machine-local, seeded once
+"~/.tmux.local.conf" = { source = ".tmux.local.conf", mode = "copy", create_if_missing = true }
+"~/.gitconfig.local" = { source = ".gitconfig.local", mode = "copy", create_if_missing = true }
+"~/.localrc" = { source = ".localrc", mode = "copy", create_if_missing = true }
+
+[tasks.tools]
+description = "Build personal Go tools into ~/bin"
+dir = "{{config_root}}/tools"
+run = [
+  "mkdir -p {{env.HOME}}/bin",
+  "make BIN_DIR={{env.HOME}}/bin",
+  "{{env.HOME}}/bin/count-commands init",
+]
+
+[tasks.bootstrap]
+description = "Build personal Go tools"
+depends = ["tools"]

@@ -201,4 +201,5 @@ __git_files () {
 }
 
 [ -f ${HOME}/.aliasrc ] && source ${HOME}/.aliasrc
+command -v mise >/dev/null && eval "$(mise activate zsh)"
 [ -f ${HOME}/.fzf.zsh ] && source ${HOME}/.fzf.zsh

@@ -1,17 +1,14 @@
 DOTFILES := $(CURDIR)
+export PATH := /opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:$(PATH)
 
-.PHONY: tools
+all: install-mise
+	mise trust "$(DOTFILES)/mise.toml"
+	mise bootstrap
 
-all: setup tools
+install-brew:
+	command -v brew >/dev/null || /bin/bash -c "$$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 
-setup: setup-dotfiles setup-programs
+install-mise: install-brew
+	command -v mise >/dev/null || brew install mise
 
-setup-dotfiles:
-	cd "$$HOME" && "$(DOTFILES)/bin/setup-dotfiles.sh"
-
-setup-programs:
-	cd "$$HOME" && "$(DOTFILES)/bin/setup-programs.sh"
-
-tools:
-	make -C "$(DOTFILES)/tools" BIN_DIR="$(HOME)/bin"
-	$(HOME)/bin/count-commands init
+.PHONY: all install-brew install-mise
