@@ -10,14 +10,17 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 const k8scurlUsage = `usage: txc k8scurl [flags] TARGET PATH [curl args...]
+       txc k8scurl --hold [flags] TARGET
 
 TARGET is svc/NAME (the default when no prefix is given), deploy/NAME, or
 pod/NAME. PATH is the request path, e.g. /healthz or /metrics?verbose=1.
@@ -29,6 +32,8 @@ forward down. curl's output and exit code pass through unchanged.
 flags (must come before PATH):
   -n, --namespace NS    namespace (default: the current context's namespace)
       --context CTX      kubeconfig context
+      --hold             keep the port-forward open in the foreground and print
+                         its URL; no PATH or curl args. Press Ctrl-C to close it.
   -p, --port PORT        service or container port, by name or number; required
                          only when the target exposes more than one
 
@@ -44,6 +49,7 @@ type k8scurlOpts struct {
 	namespace string
 	context   string
 	port      string
+	hold      bool
 	target    string
 	path      string
 	curlArgs  []string
@@ -93,12 +99,16 @@ func k8scurl(args []string) (string, error) {
 	debugf("remote port=%s", remotePort)
 
 	fwdArgs := append(o.forwardArgs(), "-n", ns)
-	localPort, stop, err := portForward(ctx, fwdArgs, kind+"/"+name, remotePort)
+	localPort, stop, done, err := portForward(ctx, fwdArgs, kind+"/"+name, remotePort)
 	if err != nil {
 		return "", err
 	}
 	defer stop()
 	debugf("forwarding 127.0.0.1:%d -> %s/%s:%s", localPort, kind, name, remotePort)
+
+	if o.hold {
+		return "", holdForward(localPort, kind+"/"+name, remotePort, done)
+	}
 
 	code, err := runCurl(curlArgs(localPort, o.path, o.curlArgs))
 	stop() // os.Exit below skips the defer
@@ -109,6 +119,20 @@ func k8scurl(args []string) (string, error) {
 		os.Exit(code)
 	}
 	return "", nil
+}
+
+// holdForward announces the forward and blocks until the user interrupts or
+// kubectl exits on its own (e.g. the pod went away).
+func holdForward(localPort int, target, remotePort string, done <-chan struct{}) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	fmt.Fprintf(os.Stderr, "forwarding http://127.0.0.1:%d -> %s:%s (Ctrl-C to stop)\n", localPort, target, remotePort)
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-done:
+		return fmt.Errorf("port-forward to %s exited", target)
+	}
 }
 
 // getArgs are the kubectl flags for the read-only `get`/`config` calls that
@@ -137,12 +161,20 @@ func parseK8scurlArgs(args []string) (*k8scurlOpts, bool, error) {
 		strFlag(&o.namespace, "-n", "--namespace"),
 		strFlag(&o.context, "--context"),
 		strFlag(&o.port, "-p", "--port"),
+		boolFlag(&o.hold, "--hold"),
 	)
 	if err != nil {
 		return nil, false, err
 	}
 	if help {
 		return nil, true, nil
+	}
+	if o.hold {
+		if len(pos) != 1 || len(tail) > 0 {
+			return nil, false, fmt.Errorf("--hold takes only TARGET (see -h)")
+		}
+		o.target = pos[0]
+		return o, false, nil
 	}
 	if len(pos) < 2 {
 		return nil, false, fmt.Errorf("need TARGET and PATH arguments (see -h)")
@@ -335,7 +367,7 @@ var forwardingLineRe = regexp.MustCompile(`127\.0\.0\.1:(\d+)`)
 // port plus a stop func that kills the forward. It fails if the forward exits
 // or the context is cancelled before it is ready; ctx only bounds that wait,
 // not the forward's lifetime.
-func portForward(ctx context.Context, fwdArgs []string, target, remotePort string) (int, func(), error) {
+func portForward(ctx context.Context, fwdArgs []string, target, remotePort string) (int, func(), <-chan struct{}, error) {
 	args := append([]string{}, fwdArgs...)
 	args = append(args, "port-forward", target, ":"+remotePort)
 	debugf("kubectl %s", strings.Join(args, " "))
@@ -343,7 +375,7 @@ func portForward(ctx context.Context, fwdArgs []string, target, remotePort strin
 	cmd := exec.Command("kubectl", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	var stderr bytes.Buffer
 	if verbose {
@@ -352,11 +384,16 @@ func portForward(ctx context.Context, fwdArgs []string, target, remotePort strin
 		cmd.Stderr = &stderr
 	}
 	if err := cmd.Start(); err != nil {
-		return 0, nil, fmt.Errorf("kubectl port-forward: %w", err)
+		return 0, nil, nil, fmt.Errorf("kubectl port-forward: %w", err)
 	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
 	stop := func() {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		<-done
 	}
 
 	type result struct {
@@ -385,13 +422,13 @@ func portForward(ctx context.Context, fwdArgs []string, target, remotePort strin
 	select {
 	case <-ctx.Done():
 		stop()
-		return 0, nil, fmt.Errorf("port-forward: %w", ctx.Err())
+		return 0, nil, nil, fmt.Errorf("port-forward: %w", ctx.Err())
 	case r := <-ready:
 		if r.err != nil {
 			stop()
-			return 0, nil, r.err
+			return 0, nil, nil, r.err
 		}
-		return r.port, stop, nil
+		return r.port, stop, done, nil
 	}
 }
 
